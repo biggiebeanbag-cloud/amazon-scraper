@@ -10,7 +10,6 @@ app = FastAPI()
 def health():
     return {"status": "ok"}
 
-# 🔥 FULL USER AGENTS
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/121 Safari/537.36",
@@ -21,7 +20,6 @@ USER_AGENTS = [
     "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 Version/15.0 Mobile Safari/604.1"
 ]
 
-# 🔥 BLOCK DETECTION
 def is_blocked(html):
     text = html.lower()
     return (
@@ -32,36 +30,25 @@ def is_blocked(html):
         len(html) < 3000
     )
 
-# 🔥 TITLE + PRICE CHECK
 def extract_title_price(html):
     soup = BeautifulSoup(html, "html.parser")
 
     title = ""
     price = ""
 
-    # Title selectors
-    title_selectors = [
-        "#productTitle",
-        "span#productTitle",
-        "#title"
-    ]
-
-    for selector in title_selectors:
+    for selector in ["#productTitle", "span#productTitle", "#title"]:
         tag = soup.select_one(selector)
         if tag:
             title = tag.get_text(strip=True)
             if title:
                 break
 
-    # Price selectors
-    price_selectors = [
+    for selector in [
         ".a-price .a-offscreen",
         ".reinventPricePriceToPayMargin span.a-offscreen",
         "span.a-price-whole",
         ".a-price-whole"
-    ]
-
-    for selector in price_selectors:
+    ]:
         tag = soup.select_one(selector)
         if tag:
             price = tag.get_text(strip=True)
@@ -70,14 +57,12 @@ def extract_title_price(html):
 
     return title, price
 
-# 🔥 STRICT EXTRACTION
 def extract_data(html):
     soup = BeautifulSoup(html, "html.parser")
 
     rating = 0
     reviews = 0
 
-    # Original rating logic only
     rating_tag = soup.select_one("#acrPopover")
     if rating_tag:
         title = rating_tag.get("title", "")
@@ -85,9 +70,8 @@ def extract_data(html):
             try:
                 rating = float(title.split(" ")[0])
             except:
-                pass
+                rating = 0
 
-    # Original review logic only
     review_tag = soup.select_one("#acrCustomerReviewText")
     if review_tag:
         text = review_tag.text.strip()
@@ -97,20 +81,16 @@ def extract_data(html):
 
     return rating, reviews
 
-# 🔥 MAIN FETCH LOGIC (5 ATTEMPTS, MAX 15 SECONDS)
 def fetch_amazon(asin):
     url = f"https://www.amazon.in/dp/{asin}"
 
     start_time = time.time()
-
     last_title = ""
     last_price = ""
 
     for attempt in range(5):
 
-        # Stop after 15 seconds total
-        elapsed = time.time() - start_time
-        if elapsed >= 60:
+        if time.time() - start_time > 60:
             break
 
         headers = {
@@ -124,21 +104,13 @@ def fetch_amazon(asin):
                 "https://www.amazon.in/",
                 "https://www.google.com/",
                 "https://www.bing.com/"
-            ]),
-            "Connection": "keep-alive",
-            "Upgrade-Insecure-Requests": "1"
+            ])
         }
 
         try:
-            response = requests.get(
-                url,
-                headers=headers,
-                timeout=30
-            )
-
+            response = requests.get(url, headers=headers, timeout=30)
             html = response.text
 
-            # 🚨 BLOCK CHECK
             if is_blocked(html):
                 time.sleep(random.uniform(1, 2))
                 continue
@@ -152,12 +124,12 @@ def fetch_amazon(asin):
             if price:
                 last_price = price
 
-            # ✅ SUCCESS IF RATING FOUND
-            if rating > 0:
+            # ✅ ALWAYS RETURN (even if rating = 0)
+            if last_title:
                 return {
                     "asin": asin,
-                    "rating": rating,
-                    "reviews": reviews,
+                    "rating": rating if rating else 0,
+                    "reviews": reviews if reviews else 0,
                     "title": last_title,
                     "price": last_price
                 }
@@ -165,31 +137,17 @@ def fetch_amazon(asin):
         except:
             pass
 
-        # ⏳ SMALL RANDOM DELAY
         time.sleep(random.uniform(0.5, 1.5))
 
-    # Final fallback:
-    # If title + price were visible during retries,
-    # accept rating/reviews as 0
-    if last_title and last_price:
-        return {
-            "asin": asin,
-            "rating": 0,
-            "reviews": 0,
-            "title": last_title,
-            "price": last_price
-        }
-
-    # ❌ FAIL
+    # ✅ FINAL FALLBACK → FORCE ZERO
     return {
         "asin": asin,
         "rating": 0,
         "reviews": 0,
-        "title": "",
-        "price": ""
+        "title": last_title,
+        "price": last_price
     }
 
-# 🚀 API ENDPOINT
 @app.get("/batch_amazon")
 def batch_amazon(asins: str):
 
@@ -197,24 +155,11 @@ def batch_amazon(asins: str):
     results = []
 
     for asin in asin_list:
-
         asin = asin.strip()
-
         if not asin:
             continue
 
         data = fetch_amazon(asin)
-
-        # 🔁 SECOND LAYER RETRY ONLY IF NOTHING WAS FOUND
-        if (
-            data["rating"] == 0 and
-            data["reviews"] == 0 and
-            not data["title"] and
-            not data["price"]
-        ):
-            time.sleep(1)
-            data = fetch_amazon(asin)
-
         results.append(data)
 
     return results
