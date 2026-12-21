@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException
 
 app = FastAPI()
-capacity = BoundedSemaphore(2)
+capacity = BoundedSemaphore(1)
 ASIN = re.compile(r"[A-Z0-9]{10}")
 PATH = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:/|$)", re.I)
 COUNT = re.compile(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{2})*,[0-9]{3}|[0-9]{1,3}(?:,[0-9]{3})+)")
@@ -17,7 +17,7 @@ COUNT = re.compile(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{2})*,[0-9]{3}|[0-9]{1,3}(?:,[
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "parser": "verified-v2"}
+    return {"status": "ok", "parser": "verified-v3"}
 
 
 def missing(asin, reason):
@@ -117,10 +117,54 @@ def parse(asin, html, url):
                 reviews=next(iter(counts)), price=price)
 
 
+HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-IN,en;q=0.9",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+}
+
+
 def fetch_amazon(asin):
+    # Use one short-lived page at a time on low memory instances.
+    try:
+        from playwright.sync_api import sync_playwright, Error
+    except ImportError:
+        return fetch_html(asin)
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, timeout=7000)
+            try:
+                page = browser.new_page(locale="en-IN")
+                def route_request(route):
+                    request = route.request
+                    if request.resource_type in ("image", "font", "media", "stylesheet"):
+                        return route.abort()
+                    if request.is_navigation_request() and identity(request.url) != asin:
+                        return route.abort()
+                    return route.continue_()
+                page.route("**/*", route_request)
+                response = page.goto("https://www.amazon.in/dp/" + asin,
+                                     wait_until="domcontentloaded", timeout=14000)
+                if not response or response.status != 200:
+                    return missing(asin, "HTTP_" + str(response.status if response else 0))
+                if page.locator("#productTitle").count() and not page.locator("#acrCustomerReviewText").count():
+                    try:
+                        page.wait_for_selector("#acrCustomerReviewText", state="attached", timeout=1600)
+                    except Error:
+                        pass
+                return parse(asin, page.content(), page.url)
+            finally:
+                browser.close()
+    except Error as exc:
+        if "BrowserType.launch" in str(exc) or "executable" in str(exc).lower():
+            return fetch_html(asin)
+        return missing(asin, "PAGE_UNAVAILABLE")
+
+
+def fetch_html(asin):
     url = "https://www.amazon.in/dp/" + asin
     try:
-        with requests.get(url, headers={"Accept-Language": "en-IN,en;q=0.9"},
+        with requests.get(url, headers=HEADERS,
                           timeout=(4, 10), allow_redirects=False, stream=True) as response:
             if response.status_code != 200:
                 return missing(asin, "HTTP_" + str(response.status_code))
@@ -147,3 +191,4 @@ def batch_amazon(asins: str):
         return [fetch_amazon(a) for a in ids]
     finally:
         capacity.release()
+
