@@ -1,6 +1,8 @@
 """Amazon India product checks. Unavailable data is never a zero rating."""
 import json
 import re
+from datetime import timezone
+from email.utils import format_datetime, parsedate_to_datetime
 from threading import BoundedSemaphore
 from urllib.parse import urljoin, urlsplit
 
@@ -17,12 +19,40 @@ COUNT = re.compile(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{2})*,[0-9]{3}|[0-9]{1,3}(?:,[
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "parser": "verified-v3"}
+    return {"status": "ok", "parser": "verified-v4"}
 
 
-def missing(asin, reason):
-    return dict(asin=asin, status=reason, error=reason, rating=None,
-                reviews=None, price=None, title="")
+def normalize_retry_after(value):
+    """Keep delta seconds or an HTTP-date; do not relay unvalidated header text."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip(" \t")
+    if not value or len(value) > 64 or not value.isascii() or not value.isprintable():
+        return None
+    if value.isdecimal():
+        return value
+    # The asctime HTTP-date format omits the time zone; otherwise HTTP dates use GMT.
+    asctime = re.fullmatch(
+        r"[A-Za-z]{3} [A-Za-z]{3} (?: [0-9]|[0-9]{2}) [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}",
+        value,
+    )
+    if not asctime and not value.endswith(" GMT"):
+        return None
+    try:
+        date = parsedate_to_datetime(value).replace(tzinfo=timezone.utc)
+        return format_datetime(date, usegmt=True)
+    except (TypeError, ValueError):
+        return None
+
+
+def missing(asin, reason, retry_after=None):
+    result = dict(asin=asin, status=reason, error=reason, rating=None,
+                  reviews=None, price=None, title="")
+    retry_after = normalize_retry_after(retry_after)
+    if retry_after is not None:
+        # Optional upstream guidance for the cloud scheduler, even when this API returns 200.
+        result["retry_after"] = retry_after
+    return result
 
 
 def identity(url):
@@ -86,6 +116,8 @@ def parse(asin, html, url):
     for node in page.select('#acrCustomerReviewText, #customerReviews [data-hook="total-review-count"], #reviewsMedley [data-hook="total-review-count"], [data-testid="ratings-histogram-global-ratings"]'):
         text = " ".join(node.stripped_strings)
         match = re.search(r"(?<![\d.,])([0-9][0-9,]*)\s+(?:(?:total|global|customer)\s+)?ratings?\b", text, re.I)
+        if not match and node.get("id") == "acrCustomerReviewText":
+            match = re.fullmatch(r"\(\s*([0-9][0-9,]*)\s*\)", text)
         if match and COUNT.fullmatch(match[1]):
             counts.add(int(match[1].replace(",", "")))
     for item in structured:
@@ -145,8 +177,10 @@ def fetch_amazon(asin):
                 page.route("**/*", route_request)
                 response = page.goto("https://www.amazon.in/dp/" + asin,
                                      wait_until="domcontentloaded", timeout=14000)
-                if not response or response.status != 200:
-                    return missing(asin, "HTTP_" + str(response.status if response else 0))
+                if not response:
+                    return missing(asin, "HTTP_0")
+                if response.status != 200:
+                    return missing(asin, "HTTP_" + str(response.status), response.headers.get("retry-after"))
                 if page.locator("#productTitle").count() and not page.locator("#acrCustomerReviewText").count():
                     try:
                         page.wait_for_selector("#acrCustomerReviewText", state="attached", timeout=1600)
@@ -167,7 +201,7 @@ def fetch_html(asin):
         with requests.get(url, headers=HEADERS,
                           timeout=(4, 10), allow_redirects=False, stream=True) as response:
             if response.status_code != 200:
-                return missing(asin, "HTTP_" + str(response.status_code))
+                return missing(asin, "HTTP_" + str(response.status_code), response.headers.get("Retry-After"))
             chunks = bytearray()
             for chunk in response.iter_content(65536):
                 chunks.extend(chunk)
